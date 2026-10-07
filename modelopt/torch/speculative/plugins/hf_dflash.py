@@ -71,6 +71,7 @@ Draft model components:
            off meta; ``_maybe_init_rotary_emb`` stays idempotent for the lazy pattern.
 """
 
+import contextlib
 import functools
 import logging
 from pathlib import Path
@@ -930,12 +931,20 @@ class HFDFlashModel(DFlashModel):
         cache_position=None,
         **kwargs,
     ):
-        """Run the frozen base model: the target hidden states, and its logits for KD."""
+        """Run the base model: the target hidden states, and its logits for KD."""
         # Multimodal models need the top-level conditional-generation forward so their
         # image/video features are inserted before the language model runs.  Keep the
         # long-standing narrow call for text-only models.
         base_forward_kwargs = _multimodal_forward_kwargs(kwargs)
-        with torch.no_grad():
+        # Only skip the graph when the base is actually frozen. Running this under
+        # no_grad unconditionally made dflash_freeze_base_model=False silently inert:
+        # convert() honors it on the parameters (requires_grad stays True), but with no
+        # graph built nothing ever reaches them, so the base is pinned at its initial
+        # weights while appearing trainable.
+        base_grad_ctx = (
+            torch.no_grad() if self.dflash_freeze_base_model else contextlib.nullcontext()
+        )
+        with base_grad_ctx:
             if base_forward_kwargs:
                 raw_outputs = super().forward(
                     input_ids=input_ids,

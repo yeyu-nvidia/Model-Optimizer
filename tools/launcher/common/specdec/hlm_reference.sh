@@ -18,12 +18,15 @@
 # (jhuang/n3.5-lightning-HLM, step_010000.pt) as a vLLM draft, then score it and
 # ours on the same held-out hidden states.
 #
-# Required environment: HF_MODEL_CKPT, DATA_DIR, OUTPUT_DIR (with draft/ from hlm_train.sh)
+# Runs hlm_train.sh first; takes the same environment and args.
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 source ${SCRIPT_DIR}/../service_utils.sh
 trap 'error_handler $0 $LINENO' ERR
 trap 'exit_handler' EXIT
+
+# Train first (args pass through), then compare against the reference.
+bash "${SCRIPT_DIR}/hlm_train.sh" "$@" || exit 1
 
 export PYTHONPATH=${PWD}/modules/Model-Optimizer:${PYTHONPATH:-}
 export HF_HOME=${OUTPUT_DIR}/hf_home

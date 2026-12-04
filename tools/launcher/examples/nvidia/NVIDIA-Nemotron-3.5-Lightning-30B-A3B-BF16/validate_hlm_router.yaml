@@ -1,5 +1,5 @@
 # VALIDATION ONLY (not for merge): hf_hlm_router.yaml plus Jiaji Huang's reference router
-# (task_4: recall on the same held-out rows; task_5: acceptance).
+# (task_1 also scores the reference on the same held-out rows; task_4: its acceptance).
 #
 # Hierarchical LM head for the Nemotron-3.5-Lightning MTP draft.
 #
@@ -58,7 +58,7 @@ pipeline:
   # Step 2: The first shard is held out; held-out argmax recall at K = 16/32/64 is
   # logged every 1000 steps in router/router.json.
   task_1:
-    script: common/specdec/hlm_train.sh
+    script: common/specdec/hlm_reference.sh
     args:
       - --epochs 3
       - --batch-rows 4096
@@ -133,22 +133,8 @@ pipeline:
       gpus_per_node: 1
       container: vllm/vllm-openai:nightly
 
-  # Validation: import the reference router and compare recall on the same rows.
-  task_4:
-    script: common/specdec/hlm_reference.sh
-    environment:
-      - HF_MODEL_CKPT: <<global_vars.hf_model>>
-      - DATA_DIR: /scratchspace/hlm_data
-      - OUTPUT_DIR: /scratchspace/hlm
-    slurm_config:
-      _factory_: "slurm_factory"
-      nodes: 1
-      ntasks_per_node: 1
-      gpus_per_node: 1
-      container: nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc20
-
   # Validation: acceptance with the reference router.
-  task_5:
+  task_4:
     script: common/specdec_bench/quick_check.sh
     args:
       - --engine VLLM

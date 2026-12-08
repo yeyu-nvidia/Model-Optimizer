@@ -113,17 +113,23 @@ class PackedBlockDataCollator:
     most of it away.
 
     Blocks are already fixed-length and already tokenized, so collation is a stack. ``labels``
-    defaults to ``input_ids``: for causal LM the shift belongs to the loss, not the data, and
-    the DFlash path shifts there (``shift_labels=not is_dflash``).
+    defaults to ``input_ids`` and, like a stored ``labels`` column, is aligned with the input
+    (``labels[i]`` is the token at ``i``). ``shift_labels`` then matches the other collators:
+    False keeps that alignment (DFlash, which shifts in its loss), True moves each row left by
+    one with the ignore index in the last position (EAGLE, whose base cross-entropy reads the
+    labels as next-token targets).
     """
 
-    def __init__(self, train_len: int | None = None):
+    def __init__(self, train_len: int | None = None, shift_labels: bool = False):
         """Initialize the collator.
 
         Args:
             train_len: Optional right-truncation target for each block.
+            shift_labels: If True, ``labels[i]`` becomes the token at ``i + 1`` (autoregressive,
+                EAGLE). If False, labels stay aligned with ``input_ids`` (DFlash).
         """
         self.train_len = train_len
+        self.shift_labels = shift_labels
 
     def __call__(self, instances):
         """Stack a list of packed blocks into a batch."""
@@ -147,6 +153,10 @@ class PackedBlockDataCollator:
         labels = column("labels")
         if labels is None:
             labels = input_ids.clone()
+        if self.shift_labels:
+            shifted = labels.new_full(labels.shape, IGNORE_TOKEN_ID)
+            shifted[:, :-1] = labels[:, 1:]
+            labels = shifted
         batch = {
             "input_ids": input_ids,
             "labels": labels,

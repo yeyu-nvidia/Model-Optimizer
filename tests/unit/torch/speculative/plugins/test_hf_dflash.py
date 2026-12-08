@@ -1881,6 +1881,81 @@ def test_base_lm_loss_needs_labels():
         model(input_ids=torch.ones(1, SEQ_LEN, dtype=torch.long))
 
 
+def _base_only_model():
+    """A trainable base trained on the base-LM term alone (draft weight 0)."""
+    model = get_tiny_llama(num_hidden_layers=4)
+    config = get_dflash_config()
+    config["dflash_freeze_base_model"] = False
+    config["dflash_draft_loss_alpha"] = 0.0
+    config["dflash_base_lm_loss_alpha"] = 1.0
+    mtsp.convert(model, [("dflash", config)])
+    return model
+
+
+def test_base_lm_loss_ignores_padded_targets():
+    """Collators can copy padded input_ids into labels; padding must never be a target."""
+    model = _base_only_model()
+    ids = torch.randint(1, model.config.vocab_size, (1, SEQ_LEN))
+    attention_mask = torch.ones_like(ids)
+    attention_mask[:, SEQ_LEN // 2 :] = 0
+    masked_labels = ids.masked_fill(attention_mask == 0, -100)
+
+    torch.manual_seed(0)
+    from_padded = model(input_ids=ids, attention_mask=attention_mask, labels=ids.clone()).loss
+    torch.manual_seed(0)
+    from_masked = model(input_ids=ids, attention_mask=attention_mask, labels=masked_labels).loss
+
+    assert from_padded.item() == pytest.approx(from_masked.item())
+
+
+def test_base_lm_loss_applies_without_draft_anchors():
+    """A batch with next-token targets but no usable draft anchor still trains the base."""
+    model = _base_only_model()
+    ids = torch.randint(1, model.config.vocab_size, (1, SEQ_LEN))
+    labels = torch.full_like(ids, -100)
+    labels[:, -1] = ids[:, -1]  # only the last position is supervised
+
+    out = model(input_ids=ids, labels=labels)
+
+    assert out.draft_metrics == {}, "expected the no-anchor early return"
+    assert out.loss.item() > 0
+    out.loss.backward()
+    base_params = [p for n, p in model.named_parameters() if "dflash_module" not in n]
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in base_params)
+
+
+def test_base_lm_loss_refused_for_offline_training():
+    """Offline DFlash deletes the base layers, so the term would have nothing to train."""
+    config = get_dflash_config(offline=True)
+    config["dflash_freeze_base_model"] = False
+    config["dflash_base_lm_loss_alpha"] = 1.0
+
+    model = get_tiny_llama(num_hidden_layers=4)
+    model.config.num_orig_hidden_layers = 4
+
+    with pytest.raises(ValueError, match="online training"):
+        mtsp.convert(model, [("dflash", config)])
+
+
+@pytest.mark.parametrize(
+    "head_fields",
+    [
+        {"projector_type": "dspark", "markov_rank": 4},
+        {"projector_type": "domino", "emb_dim": 8, "gru_hidden_dim": 8},
+    ],
+    ids=["dspark", "domino"],
+)
+def test_base_lm_loss_refused_for_variants_with_their_own_base_forward(head_fields):
+    """DSpark and Domino run the base under no_grad and return no base logits."""
+    config = get_dflash_config()
+    config["dflash_architecture_config"].update(head_fields)
+    config["dflash_freeze_base_model"] = False
+    config["dflash_base_lm_loss_alpha"] = 1.0
+
+    with pytest.raises(ValueError, match="not supported"):
+        mtsp.convert(get_tiny_llama(num_hidden_layers=4), [("dflash", config)])
+
+
 def test_packed_data_path_selects_the_packed_mode():
     """mode is derived from which data-source field is set, never taken on trust."""
     from modelopt.torch.speculative.plugins.hf_training_args import DataArguments

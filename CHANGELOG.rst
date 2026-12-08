@@ -44,6 +44,9 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- Add ``dflash_base_lm_loss_alpha`` (default ``0.0``, off): weight of a language-modelling cross-entropy on the base model's own next-token prediction, added to the draft loss. With a trainable base the only gradient otherwise comes from the draft objective, so the base drifts toward whatever is easiest to draft rather than toward predicting text. Requires ``dflash_freeze_base_model=False``, online training, a variant whose base forward returns the base logits (not DSpark or Domino), and labels in the batch; each is checked rather than silently ignored. Padded positions are never targets.
+- Add ``data.packed_data_path``: a ``datasets.save_to_disk`` directory of fixed-length pre-tokenized blocks, selecting a new ``packed`` data mode. This is the pretraining-style path -- raw corpus text has no conversation structure, so the chat-template collator the online path uses cannot express it. Packing stays the caller's job, so it can be done once and shared byte-identically by runs being compared. ``labels`` is optional and defaults to ``input_ids``; ``sample_size`` limits the blocks used, and EAGLE runs get next-token-shifted labels like the other data modes.
+- Add ``dflash_draft_loss_alpha`` (default ``1.0``): weight of the draft objective in the total loss. Setting it to ``0.0`` alongside ``dflash_base_lm_loss_alpha`` trains the base on language modelling alone while every other code path stays identical, which is what makes a control arm expressible for experiments measuring what a drafter costs the base. Setting both weights to zero is refused.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
@@ -119,6 +122,8 @@ Changelog
 - Fix ONNX AutoTune benchmarking every candidate with one uniform Q/DQ scale, which enabled TensorRT fusions that the final quantized model (with real scales) cannot use, so it could run slower than measured. Candidates now get different activation scales, set so that their measured latency matches the final quantized model as closely as possible (``use_varied_activation_scales=False`` in the AutoTune ``Config`` restores the previous behavior); AutoTune CLI runs (``python -m modelopt.onnx.quantization.autotune``) resumed from an older state file keep the previous behavior.
 
 *Speculative Decoding*
+
+- ``dflash_freeze_base_model=False`` now actually trains the base model of DFlash, DFlash2 and LiLiCorr (DSpark and Domino still run their base under ``torch.no_grad()`` and now warn). The base forward ran under an unconditional ``torch.no_grad()``, so the flag was honoured on the parameters while no autograd graph was built and no gradient ever reached them; the base stayed at its initial weights for the whole run. Training with the base unfrozen now also costs the activation memory that implies.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
@@ -420,10 +425,6 @@ Changelog
 - LiLiCorr now trains offline and in streaming mode, not only online: the target logits its distractor penalty reads are reconstructed from the captured final hidden state, the same path self-logit distillation uses.
 - Add ``dflash_lilicorr_w_cal`` (default ``0.0``, off): an optional LiLiCorr proposal-calibration term, a KL divergence from the target's distribution over each slot's candidates to the reranker's candidate distribution, usable in place of the distractor penalty.
 - ``examples/speculative_decoding/distributed_generate/server_generate_vlm_sglang.py`` ``--api_mode openai`` works against any OpenAI-compatible server, including vLLM, and gains ``--media_inline`` to send media as base64 ``data:`` URIs. Without ``--media_url_base`` or ``--media_inline`` the media path is still passed through verbatim, which only servers that read their own filesystem resolve (SGLang native does; vLLM needs ``--allowed-local-media-path``); that case now warns.
-- ``dflash_freeze_base_model=False`` now actually trains the base model. The base forward ran under an unconditional ``torch.no_grad()``, so the flag was honoured on the parameters while no autograd graph was built and no gradient ever reached them; the base stayed at its initial weights for the whole run. Training with the base unfrozen now also costs the activation memory that implies.
-- Add ``dflash_base_lm_loss_alpha`` (default ``0.0``, off): weight of a language-modelling cross-entropy on the base model's own next-token prediction, added to the draft loss. With a trainable base the only gradient otherwise comes from the draft objective, so the base drifts toward whatever is easiest to draft rather than toward predicting text. Requires ``dflash_freeze_base_model=False`` and labels in the batch; both are checked rather than silently ignored.
-- Add ``data.packed_data_path``: a ``datasets.save_to_disk`` directory of fixed-length pre-tokenized blocks, selecting a new ``packed`` data mode. This is the pretraining-style path -- raw corpus text has no conversation structure, so the chat-template collator the online path uses cannot express it. Packing stays the caller's job, so it can be done once and shared byte-identically by runs being compared. ``labels`` is optional and defaults to ``input_ids``.
-- Add ``dflash_draft_loss_alpha`` (default ``1.0``): weight of the draft objective in the total loss. Setting it to ``0.0`` alongside ``dflash_base_lm_loss_alpha`` trains the base on language modelling alone while every other code path stays identical, which is what makes a control arm expressible for experiments measuring what a drafter costs the base. Setting both weights to zero is refused.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

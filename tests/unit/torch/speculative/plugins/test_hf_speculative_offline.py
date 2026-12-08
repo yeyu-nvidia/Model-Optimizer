@@ -97,6 +97,43 @@ def test_vlm_data_module_passes_dflash_label_mode(monkeypatch):
     assert module["data_collator"] is collator.return_value
 
 
+@pytest.mark.parametrize("shift_labels", [True, False])
+def test_packed_data_module_honours_shift_labels_and_sample_size(tmp_path, shift_labels):
+    """Packed mode limits the dataset to sample_size and passes the label alignment through.
+
+    EAGLE (shift_labels=True) reads labels as next-token targets in its unfrozen-base
+    cross-entropy; DFlash (False) shifts in its own loss and needs them aligned.
+    """
+    datasets = pytest.importorskip("datasets")
+    datasets.Dataset.from_dict(
+        {"input_ids": [list(range(i, i + 8)) for i in range(5)]}
+    ).save_to_disk(str(tmp_path / "blocks"))
+    data_args = argparse.Namespace(
+        mode="packed", packed_data_path=str(tmp_path / "blocks"), sample_size=3, chat_template=None
+    )
+
+    module = make_speculative_data_module(
+        MagicMock(), data_args, train_len=8, shift_labels=shift_labels
+    )
+
+    assert len(module["train_dataset"]) == 3
+    batch = module["data_collator"]([module["train_dataset"][0]])
+    ids = batch["input_ids"][0]
+    if shift_labels:
+        assert torch.equal(batch["labels"][0, :-1], ids[1:])
+        assert batch["labels"][0, -1].item() == -100
+    else:
+        assert torch.equal(batch["labels"][0], ids)
+
+
+def test_packed_collator_shifts_explicit_labels():
+    """A stored labels column is input-aligned like the default, and shifts the same way."""
+    rows = [{"input_ids": torch.arange(6), "labels": torch.tensor([-100, -100, 2, 3, 4, 5])}]
+    batch = transformers_dataset.PackedBlockDataCollator(shift_labels=True)(rows)
+
+    assert batch["labels"].tolist() == [[-100, 2, 3, 4, 5, -100]]
+
+
 def test_vlm_data_collator_accepts_unshifted_labels(monkeypatch):
     """The real VLM collator must support DFlash's unshifted labels."""
     processor = types.SimpleNamespace(tokenizer=get_tiny_tokenizer())
@@ -206,6 +243,28 @@ def test_vlm_collator_applies_pixel_limits_to_image_processor():
 
     transformers_dataset.VisionLanguageDataCollator._configure_image_processor(
         processor, {"min_pixels": 64, "max_pixels": 512}
+    )
+
+    assert image_processor.size == {"shortest_edge": 64, "longest_edge": 512}
+
+
+def test_vlm_collator_construction_caps_image_processor(monkeypatch):
+    """Building the collator, not only the helper, must bind the image pixel bounds."""
+    tokenizer = get_tiny_tokenizer()
+    image_processor = types.SimpleNamespace(size={"shortest_edge": 32, "longest_edge": 16777216})
+    processor = types.SimpleNamespace(
+        tokenizer=tokenizer, image_processor=image_processor, video_processor=None
+    )
+    monkeypatch.setattr(
+        transformers_dataset.transformers.AutoProcessor,
+        "from_pretrained",
+        MagicMock(return_value=processor),
+    )
+    monkeypatch.setenv("VLM_MIN_PIXELS", "64")
+    monkeypatch.setenv("VLM_MAX_PIXELS", "512")
+
+    transformers_dataset.VisionLanguageDataCollator(
+        processor="dummy-vlm-processor", chat_template="{{ messages }}"
     )
 
     assert image_processor.size == {"shortest_edge": 64, "longest_edge": 512}

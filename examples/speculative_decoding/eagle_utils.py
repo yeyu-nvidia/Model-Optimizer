@@ -152,9 +152,13 @@ def make_speculative_data_module(
         from datasets import load_from_disk
 
         train_dataset = load_from_disk(data_args.packed_data_path)
+        if sample_size > 0:
+            train_dataset = train_dataset.select(range(min(sample_size, len(train_dataset))))
         train_dataset.set_format(type="torch")
         print_rank_0(f"Loaded {len(train_dataset)} packed blocks from {data_args.packed_data_path}")
-        data_collator = PackedBlockDataCollator(train_len=train_len)
+        # EAGLE's unfrozen-base cross-entropy reads labels as next-token targets, as the
+        # online and offline paths provide them; DFlash keeps them unshifted.
+        data_collator = PackedBlockDataCollator(train_len=train_len, shift_labels=shift_labels)
 
     elif mode == "online":
         train_dataset = ShardedDataset("json", data_files=data_args.data_path)

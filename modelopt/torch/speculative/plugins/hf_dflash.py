@@ -437,6 +437,29 @@ class HFDFlashModel(DFlashModel):
                 "dflash_base_lm_loss_alpha > 0 requires dflash_freeze_base_model=False; "
                 "on a frozen base the term has no gradient and would do nothing."
             )
+        if self.dflash_base_lm_loss_alpha > 0.0 and self.dflash_offline:
+            # Offline training deletes the base layers below and feeds pre-dumped states, so
+            # there is no base forward for the term to train.
+            raise ValueError(
+                "dflash_base_lm_loss_alpha > 0 needs online training: offline DFlash deletes "
+                "the base layers, so there is no base forward for the term to train."
+            )
+        own_base_forward = type(self)._online_base_outputs is not (
+            HFDFlashModel._online_base_outputs
+        )
+        if own_base_forward and not self.dflash_freeze_base_model:
+            logger.warning(
+                "%s runs its base forward under no_grad, so dflash_freeze_base_model=False "
+                "leaves the base untrained.",
+                type(self).__name__,
+            )
+        if self.dflash_base_lm_loss_alpha > 0.0 and own_base_forward:
+            # DSpark and Domino run their own base forward, under no_grad and without the
+            # base logits the term is computed from.
+            raise ValueError(
+                f"dflash_base_lm_loss_alpha > 0 is not supported for {type(self).__name__}: "
+                "its base forward builds no graph and returns no base logits."
+            )
 
         # Freeze base model
         if self.dflash_freeze_base_model:
@@ -1068,6 +1091,44 @@ class HFDFlashModel(DFlashModel):
             names.append("backbone_accuracy")
         return LossOutput(loss, zero, dict.fromkeys(names, zero))
 
+    def _compose_loss(self, draft_loss, base_outputs, labels, attention_mask):
+        """The step's total loss: the weighted draft objective plus the base-LM anchor.
+
+        The base-LM term anchors a trainable base to language modelling. Without it the only
+        gradient reaching an unfrozen base comes from the draft objective, so the base drifts
+        toward whatever is easiest to draft rather than toward predicting text.
+        """
+        loss = draft_loss
+        if self.dflash_draft_loss_alpha != 1.0:
+            # Scaling rather than skipping: the draft module still runs, so a control arm
+            # differs from its co-trained twin by the draft GRADIENT alone and not by which
+            # code executed.
+            loss = loss * self.dflash_draft_loss_alpha
+        if self.dflash_base_lm_loss_alpha == 0.0:
+            return loss
+        if labels is None:
+            raise ValueError(
+                "dflash_base_lm_loss_alpha > 0 needs labels in the batch; the data "
+                "module must be built with return_labels=True."
+            )
+        if base_outputs.logits is None:
+            raise ValueError("dflash_base_lm_loss_alpha > 0 needs the base model's logits.")
+        # Standard causal shift: DFlash's collator leaves labels unshifted
+        # (shift_labels=not is_dflash), so it is done here rather than assumed.
+        shift_logits = base_outputs.logits[:, :-1].float()
+        shift_labels = labels[:, 1:]
+        if attention_mask is not None:
+            # Collators can copy padded input_ids into labels; padding is never a target.
+            shift_labels = shift_labels.masked_fill(
+                attention_mask[:, 1:] == 0, LabelSmoother.ignore_index
+            )
+        base_lm_loss = F.cross_entropy(
+            shift_logits.reshape(-1, shift_logits.size(-1)),
+            shift_labels.reshape(-1),
+            ignore_index=LabelSmoother.ignore_index,
+        )
+        return loss + self.dflash_base_lm_loss_alpha * base_lm_loss
+
     def forward(
         self,
         input_ids=None,
@@ -1172,8 +1233,11 @@ class HFDFlashModel(DFlashModel):
             # An all-masked answer-only batch: nothing to train, but DDP still reduces.
             # draft_metrics is empty rather than absent: the forward's output carries the
             # key on every step, so a reader never has to ask whether this was such a batch.
+            # The base-LM term does not depend on draft anchors, so it still applies.
             return ModelOutput(
-                loss=self._draft_zero_loss(device),
+                loss=self._compose_loss(
+                    self._draft_zero_loss(device), base_outputs, labels, attention_mask
+                ),
                 logits=base_outputs.logits,
                 train_acc=[[0.0]],
                 draft_metrics={},
@@ -1207,34 +1271,7 @@ class HFDFlashModel(DFlashModel):
             input_ids, loss_mask, anchor_positions, block_keep_mask, base_outputs, hidden
         )
         out = self._compute_loss(self._loss_context(batch))
-        loss = out.loss
-
-        # Anchor a trainable base to language modelling. Without this the only gradient
-        # reaching an unfrozen base comes from the draft objective, so the base drifts
-        # toward whatever is easiest to draft rather than toward predicting text.
-        if self.dflash_draft_loss_alpha != 1.0:
-            # Scaling rather than skipping: the draft module still runs, so a control arm
-            # differs from its co-trained twin by the draft GRADIENT alone and not by which
-            # code executed.
-            loss = loss * self.dflash_draft_loss_alpha
-
-        if self.dflash_base_lm_loss_alpha > 0.0:
-            if labels is None:
-                raise ValueError(
-                    "dflash_base_lm_loss_alpha > 0 needs labels in the batch; the data "
-                    "module must be built with return_labels=True."
-                )
-            base_logits = base_outputs.logits
-            # Standard causal shift: DFlash's collator leaves labels unshifted
-            # (shift_labels=not is_dflash), so it is done here rather than assumed.
-            shift_logits = base_logits[:, :-1].float()
-            shift_labels = labels[:, 1:]
-            base_lm_loss = F.cross_entropy(
-                shift_logits.reshape(-1, shift_logits.size(-1)),
-                shift_labels.reshape(-1),
-                ignore_index=-100,
-            )
-            loss = loss + self.dflash_base_lm_loss_alpha * base_lm_loss
+        loss = self._compose_loss(out.loss, base_outputs, labels, attention_mask)
 
         return ModelOutput(
             loss=loss,
